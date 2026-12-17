@@ -1,0 +1,570 @@
+'''환경 설정'''
+#문서 저장 기능을 하지 않고-->그 그래프 하고 각 품사%는 pdf OR 이미지 파일으로 저장하기
+import tkinter as tk
+from tkinter import filedialog,messagebox
+from kiwipiepy import Kiwi
+from docx import Document
+import threading#코드 실행할때 렉걸린 문제 해결하기 위해. 오랫걸린 명령을 실행할때 전체 진행을 막히기 않기 위해 import한다.
+from google import genai#gemiai 부러오기
+import re
+from collections import Counter
+from matplotlib import rcParams
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+#그래프 한글 깨짐 방지
+rcParams['font.family']=['Malgun Gothic','AppleGothic','NanumGothic','Microsoft YaHei','DejaVu Sans']
+rcParams['axes.unicode_minus']=False
+
+#Kiwi 태그 → 품사 이름 (문장부호는 제외)
+POS_NAMES={'NNG':'명사','NNP':'명사','NNB':'명사','NP':'대명사','NR':'수사',
+           'VV':'동사','VA':'형용사','VX':'보조용언','VCP':'지정사','VCN':'지정사',
+           'MAG':'부사','MAJ':'부사','MM':'관형사','IC':'감탄사',
+           'XPN':'접사','XSN':'접사','XSV':'접사','XSA':'접사','XSM':'접사','XR':'어근',
+           'SL':'외국어','SH':'한자','SN':'숫자'}
+#단어 빈도에 포함할 품사(조사·어미·접사 제외)
+WORD_TAGS={'NNG','NNP','NR','NP','VV','VA','MAG','MM','IC','XR','SL','SH'}
+
+GEMINI_API_KEY=f'API key'#gemiai를 사용할때 사용한 API키
+
+class GUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("AI Document Analysis Tool-왕학림")
+        self.geometry("1500x900")
+
+        #左侧导航栏
+        sidebar=tk.Frame(self,width=100,bg='blue')
+        sidebar.pack(side='left',fill="y")
+        sidebar.pack_propagate(False)#pack_propagate-->一般情况下tkinter的frame（框架）会自动调整大小，false就是关掉这种自动调整，防止干扰我们架构。
+
+        #右侧页面容器
+        container=tk.Frame(self)
+        container.pack(side='right',fill='both',expand=True)#fill='both'就是让他按照剩余,x,y轴填充剩余空间。expand=True是允许它扩张，获得剩余空间。
+
+        self.pages={}#实行下面这个for文以后会变成{'page1':frame_1,'page2':frame2,'page3':frame3,'page4':frame4}
+        self.buttons={}#{’page1':btn_1,'page':btn_2...}以后可以直接通过self.buttons['page1']来呼出对象，方便修改。
+
+        for name in ['page1','page2','page3']:
+            page=tk.Frame(container)#tk.Frame(???)决定了他在哪个页面创造框架，上面tk.Frame（self）实在主页面创建，这里是在右侧容器中创建4个页面。
+            page.place(relx=0,rely=0,relwidth=1,relheight=1)
+            self.pages[name]=page
+
+            btn=tk.Button(sidebar,text=name,relief='flat',height=2,bg='yellow',fg='black',activebackground='#555',command=lambda n=name:self.show_page(n))
+            #relief-->按钮样式，height--》按钮高度，bg背景色，fg字体色，activebackground=按钮被激活时背景色
+            #command
+            btn.pack(fill='x',pady=1)
+            #fill='x'沿x轴横向填满父容器。pady=1--》按钮上下间距为1
+            self.buttons[name]=btn
+            #将按钮保存到字典
+        self.build_page1(self.pages['page1'])
+        self.build_page2(self.pages['page2'])
+        self.build_page3(self.pages['page3'])
+        self.show_page('page1')
+
+    def show_page(self, name):
+        self.pages[name].tkraise()#tkraise（）-->显示对应画面（）没写的情况下直接在默认画面播放
+        if name=='page2':
+            self.refresh_page2()#page2로 올 때마다 page1의 원문을 새로 가져옴
+        if name=='page3':
+            self.refresh_page3()#page1에서 나눈 파트를 새로 가져옴
+        for n, b in self.buttons.items():
+            b.config(bg='#0078d7' if n == name else '#2b2b2b')
+
+#페이지1에서 나온 내용들/여기 page는 나중에 frame는 넣어야 하고 子系frame
+    def build_page1(self,page):
+        self.parts={}
+        left_docx=tk.LabelFrame(page,text='원문')
+        left_docx.pack(side='left',fill='both',expand=True,padx=8,pady=8)
+        tk.Button(left_docx,text='문서도입(docx)',height=1,command=self.import_docx).pack(fill='x',padx=4,pady=(4,2))
+
+        src_scroll=tk.Scrollbar(left_docx)#스크롤바를 추가
+        src_scroll.pack(side='right',fill='y')
+        self.src_text=tk.Text(left_docx,wrap='word',yscrollcommand=src_scroll.set)#yscrollcommand 스크롤바랑 연동시킴.
+        self.src_text.pack(fill='both',expand=True)
+        src_scroll.config(command=self.src_text.yview)#y축 기준으로 이동가능한 옵션
+
+        #右上角的part(key)
+        right=tk.Frame(page,width=560)
+        right.pack(side='right',fill='y',padx=(0,8),pady=8)
+        right.pack_propagate(False)
+        self.part_entry=tk.Entry(right)
+        self.part_entry.pack(fill='x',ipady=4)
+
+        #中：内容框(value)
+        middle=tk.Frame(right)
+        middle.pack(fill='x',pady=8)
+
+        text_box=tk.Frame(middle)
+        text_box.pack(side='left',fill='both',expand=True)
+
+        edit_scroll=tk.Scrollbar(text_box)
+        edit_scroll.pack(side='right',fill='y')
+        self.edit_text=tk.Text(text_box,wrap='word',height=12,width=30,yscrollcommand=edit_scroll.set)
+        self.edit_text.pack(side='left',fill='both',expand=True)
+        edit_scroll.config(command=self.edit_text.yview)
+
+        tk.Button(middle,text='확인',width=8,command=self.confirm_part).pack(side='right',fill='y',padx=(6,0))
+
+        #목록 준비 함수
+        list_frame=tk.Frame(right)
+        list_frame.pack(fill='both',expand=True)
+
+        list_scroll=tk.Scrollbar(list_frame)
+        list_scroll.pack(side='right',fill='y')
+        self.part_list=tk.Listbox(list_frame,yscrollcommand=list_scroll.set)
+        self.part_list.pack(side='left',fill='both',expand=True)
+        list_scroll.config(command=self.part_list.yview)
+
+        self.part_list.bind('<Double-Button-1>',self.load_part)#bind로 발생함수를 실행하기. 해당 위젯에서 마우스 왼쪽 클릭할떄
+
+
+        #AI 요약 준비 함수
+        sum_frame=tk.LabelFrame(right,text='AI 요약')
+        sum_frame.pack(fill='x',pady=(0,8))
+
+        tk.Button(sum_frame,text='원문 요약',width=8,command=self.summarize_src).pack(side='right',fill='y',padx=(6,4),pady=4)
+
+        sum_scroll=tk.Scrollbar(sum_frame)
+        sum_scroll.pack(side='right',fill='y')
+        self.sum_text=tk.Text(sum_frame,wrap='word',height=30,width=30,yscrollcommand=sum_scroll.set)
+        self.sum_text.pack(side='left',fill='both',expand=True)
+        sum_scroll.config(command=self.sum_text.yview)
+
+    def build_page2(self,page2):
+        left_docx = tk.LabelFrame(page2, text='원문')
+        left_docx.pack(side='left', fill='both', expand=True, padx=8, pady=8)
+
+        src2_scroll = tk.Scrollbar(left_docx)  # 스크롤바를 추가
+        src2_scroll.pack(side='right', fill='y')
+        self.src_text2 = tk.Text(left_docx, wrap='word', state='disabled',yscrollcommand=src2_scroll.set)
+        #yscrollcommand 스크롤바랑 연동시킴.
+        #state='disabled' 수정 불가.
+        self.src_text2.pack(fill='both', expand=True)
+        src2_scroll.config(command=self.src_text2.yview)
+
+        self.src_text2.tag_config('h1',background='yellow')#형광화
+
+        #오른쪽: 검색 영역 추가
+        right2=tk.Frame(page2,width=560)
+        right2.pack(side='right',fill='y',padx=(0,8),pady=8)
+        right2.pack_propagate(False)
+
+        #맨 위:검색창+작은 검색 버튼
+        search_bar=tk.Frame(right2)
+        search_bar.pack(fill='x')
+        self.search_entry=tk.Entry(search_bar)
+        self.search_entry.pack(side='left',fill='x',expand=True,ipady=4)
+        tk.Button(search_bar,text='검색',width=5,command=self.search_word).pack(side='right',padx=(6,0))
+
+        #검색 결과 목록+part명
+        result_frame = tk.Frame(right2)
+        result_frame.pack(fill='both', expand=True, pady=8)
+        result_frame.rowconfigure(0, weight=1)
+        result_frame.columnconfigure(0, weight=1)
+
+        self.result_scroll = tk.Scrollbar(result_frame, orient='vertical', command=self.scroll_both)  # 맨 오른쪽 세로
+        result_xscroll = tk.Scrollbar(result_frame, orient='horizontal')  # 문장 목록 밑 가로
+
+        self.result_list = tk.Listbox(result_frame, exportselection=False,
+                                      yscrollcommand=self.result_scroll.set,
+                                      xscrollcommand=result_xscroll.set)
+        self.part_name_list = tk.Listbox(result_frame, width=14, exportselection=False)
+
+        self.result_list.grid(row=0, column=0, sticky='nsew')
+        self.part_name_list.grid(row=0, column=1, sticky='ns')
+        self.result_scroll.grid(row=0, column=2, sticky='ns')
+        result_xscroll.grid(row=1, column=0, sticky='ew')
+
+        result_xscroll.config(command=self.result_list.xview)
+
+        self.result_list.bind('<MouseWheel>', self.wheel_both)
+        self.part_name_list.bind('<MouseWheel>', self.wheel_both)
+
+
+    def on_yscroll(self,first,last):
+        self.result_scroll.set(first,last)
+        self.part_name_list.yview_moveto(first)
+
+    def scroll_both(self,*args):
+        self.result_list.yview(*args)
+        self.part_name_list.yview(*args)
+
+    def wheel_both(self,event):
+        self.scroll_both('scroll',-1 if event.delta>0 else 1,'units')
+        return 'break'
+    def search_word(self):
+        word=self.search_entry.get().strip()
+        self.result_list.delete(0,'end')
+        self.part_name_list.delete(0,'end')
+        self.src_text2.tag_remove('h1','1.0','end')#이전 형광 표시 지우기
+        if not word:
+            return
+
+        #원문에서 검색어 형광 표시
+        start='1.0'
+        while True:
+            pos=self.src_text2.search(word,start,stopindex='end',nocase=True)
+            if not pos:
+                break
+            end=f'{pos}+{len(word)}c'
+            self.src_text2.tag_add('h1',pos,end)
+            start=end
+
+        #검색어가 들어간 문장을 목록에 표시+해당 part명
+        text=self.src_text2.get('1.0','end-1c')
+        sentences=[s.strip() for s in re.findall(r'[^.!?。！？\n]+[.!?。！？]*',text)if s.strip()]
+        found=False
+        for s in sentences:
+            if word.lower() in s.lower():
+                self.result_list.insert('end',s)
+                self.part_name_list.insert('end',self.find_part_name(s))
+                found=True
+        if not found:
+            self.result_list.insert('end','검색 결과가 없습니다.')
+
+    def find_part_name(self,sentence):
+        s=''.join(sentence.split())#공백/줄바꿈 차이 무시하고 비교
+        names=[name for name,value in self.parts.items()if s in ''.join(value.split())]
+        return','.join(names)#아직 part로 정하지 않았으면 빈칸
+
+
+
+    # page1 원문 내용을 page2 원문 화면으로 복사+업데이트 기능 포함.
+    def refresh_page2(self):
+        self.src_text2.config(state='normal')#수정 활성화
+        self.src_text2.delete('1.0','end')#기준 내용 삭제
+        self.src_text2.insert('1.0',self.src_text.get('1.0','end-1c'))#page1 내용을 붙여놓기
+        self.src_text2.config(state='disabled')#다시 수정 불가능
+
+#나눈 파트를 저장하는 기능
+    def confirm_part(self):
+        name=self.part_entry.get().strip()#-->양쪽 끝에 있는 공백을 제거하는 함수다.split()와 헷갈림 방지.
+        content=self.edit_text.get('1.0','end-1c').strip()
+
+        if not name:
+            messagebox.showwarning('알림','파트명을 입력하세요')
+            return
+        if not content:
+            messagebox.showwarning('알림','내용을 입력하세요')
+            return
+        #key+value
+        self.parts[name]=content
+        #번호 목록 업데이트
+        self.part_list.delete(0,'end')
+        for i,k in enumerate(self.parts,1):
+            self.part_list.insert('end',f'{i}.{k}')
+
+        #입력칸 비우기
+        self.part_entry.delete(0,'end')
+        self.edit_text.delete('1.0','end')
+
+
+    def load_part(self,event=None):#수정하기 편하기 위해-->더블 클릭하면 해당 파트 내용을 부러오기
+        sel=self.part_list.curselection()
+        if not sel:
+            return
+        key=list(self.parts.keys())[sel[0]]
+        #입력창에 있는 내용을 다 삭제.
+        self.part_entry.delete(0,'end')
+        self.part_entry.insert(0,key)#key를 부러오기
+        self.edit_text.delete('1.0','end')
+        self.edit_text.insert('1.0',self.parts[key])#value를 부러오기
+
+
+
+    #문서를 부러오고 랭크 요청한다.
+    def import_docx(self):
+        path=filedialog.askopenfilename(
+            title='docx 파일 선택',
+            filetypes=[('word 문서','*.docx')])
+        if not path:
+            return
+        try:
+            doc=Document(path)
+        except Exception as e:
+            messagebox.showerror('오류',f"파일을 열 수 없습니다.\n")
+            return
+        content='\n'.join(p.text for p in doc.paragraphs)
+        self.src_text.delete('1.0','end')
+        self.src_text.insert('1.0',content)
+
+    # AI 요약 기능.
+    def summarize_src(self):
+        text=self.src_text.get('1.0','end-1c').strip()
+        if not text:
+            messagebox.showwarning('알림','원문이 비어 있습니다.')
+            return
+        self.sum_text.delete('1.0','end')
+        self.sum_text.insert('1.0','요약 중...')
+        #API 호출 중 화면이 멈추지 않도독 스레드로 실행
+        threading.Thread(target=self._run_summary,args=(text,),daemon=True).start()
+
+    #genmiai에게 요청한 함수
+    def _run_summary(self,text):
+        try:
+            client=genai.Client(api_key=GEMINI_API_KEY)#내 API로 설정
+            resp=client.models.generate_content(model='gemini-3.5-flash',contents=f'다음 문서를 한국어로 간결하게 요약해 줘!\n\n{text}')
+            result=resp.text
+        except Exception as e:
+            result=f'오류:{e}'
+        self.sum_text.after(0,lambda:self._show_summary(result))
+
+
+
+    #AI 요약한 내용 show
+    def _show_summary(self,result):
+        self.sum_text.delete('1.0','end')
+        self.sum_text.insert('1.0',result)
+
+    #페이지3: 파트별 품사 비율 + 단어 빈도
+    def build_page3(self,page):
+        self.kiwi=None
+        self.kiwi_error=None
+        self.token_cache={}
+        self.selected_part=tk.StringVar(value='')
+        threading.Thread(target=self._load_kiwi,daemon=True).start()#Kiwi는 로딩이 느려서 스레드로 실행
+
+        #왼쪽
+        left=tk.Frame(page)
+        left.pack(side='left',fill='both',expand=True,padx=8,pady=8)
+
+        top=tk.Frame(left)
+        top.pack(fill='x')
+        tk.Button(top,text='추가',width=14,height=2,command=self.add_part_window).pack(side='left',padx=(0,8))
+        tk.Button(top,text='삭제',width=14,height=2,command=self.delete_part).pack(side='left',padx=(0,8))
+        tk.Button(top,text='저장(PNG/PDF)',width=14,height=2,command=self.save_graph).pack(side='right')
+
+        #아래 % 표시칸
+        self.percent_text=tk.Text(left,height=6,wrap='word',state='disabled')
+        self.percent_text.pack(side='bottom',fill='x',pady=(8,0))
+
+        #파트 선택(동그라미 버튼)
+        radio_box=tk.LabelFrame(left,text='파트')
+        radio_box.pack(side='left',fill='y',pady=(8,0))
+        canvas=tk.Canvas(radio_box,width=130,highlightthickness=0)
+        scroll=tk.Scrollbar(radio_box,command=canvas.yview)
+        canvas.config(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y')
+        canvas.pack(side='left',fill='y')
+        self.radio_frame=tk.Frame(canvas)
+        canvas.create_window(0,0,window=self.radio_frame,anchor='nw')
+        self.radio_frame.bind('<Configure>',lambda e:canvas.config(scrollregion=canvas.bbox('all')))
+
+        #원형 그래프
+        self.pie_fig=Figure(figsize=(5,5),dpi=100)
+        self.pie_canvas=FigureCanvasTkAgg(self.pie_fig,master=left)
+        self.pie_canvas.get_tk_widget().pack(side='left',fill='both',expand=True,pady=(8,0))
+
+        #오른쪽
+        right=tk.Frame(page,width=620)
+        right.pack(side='right',fill='y',padx=(0,8),pady=8)
+        right.pack_propagate(False)
+
+        bar=tk.Frame(right)
+        bar.pack(fill='x')
+        self.part_search_entry=tk.Entry(bar)
+        self.part_search_entry.pack(side='left',fill='x',expand=True,ipady=4)
+        self.part_search_entry.bind('<Return>',lambda e:self.search_part())
+        tk.Button(bar,text='검색',width=6,command=self.search_part).pack(side='right',padx=(6,0))
+
+        freq_frame=tk.Frame(right)
+        freq_frame.pack(fill='x',pady=8)
+        freq_scroll=tk.Scrollbar(freq_frame)
+        freq_scroll.pack(side='right',fill='y')
+        self.freq_list=tk.Listbox(freq_frame,height=14,yscrollcommand=freq_scroll.set)
+        self.freq_list.pack(side='left',fill='both',expand=True)
+        freq_scroll.config(command=self.freq_list.yview)
+
+        self.bar_fig=Figure(figsize=(6,4),dpi=100)
+        self.bar_canvas=FigureCanvasTkAgg(self.bar_fig,master=right)
+        self.bar_canvas.get_tk_widget().pack(fill='both',expand=True)
+
+    def _load_kiwi(self):
+        try:
+            self.kiwi=Kiwi()
+        except Exception as e:
+            self.kiwi_error=str(e)
+
+    def refresh_page3(self):
+        for w in self.radio_frame.winfo_children():
+            w.destroy()
+        if self.selected_part.get() not in self.parts:
+            self.selected_part.set(next(iter(self.parts),''))
+        for name in self.parts:
+            tk.Radiobutton(self.radio_frame,text=name,value=name,variable=self.selected_part,
+                           anchor='w',command=self.show_part).pack(fill='x')
+        self.show_part()
+
+    def analyze(self,name):#파트 내용을 형태소 분석(한 번 분석한 내용은 저장해 둠)
+        content=self.parts[name]
+        if content not in self.token_cache:
+            self.token_cache[content]=self.kiwi.tokenize(content)
+        pos=Counter()
+        words=Counter()
+        for t in self.token_cache[content]:
+            tag=t.tag.split('-')[0]#VV-I 같은 태그 처리
+            if tag in POS_NAMES:
+                pos[POS_NAMES[tag]]+=1
+            elif tag.startswith('J'):
+                pos['조사']+=1
+            elif tag.startswith('E'):
+                pos['어미']+=1
+            if tag in WORD_TAGS:
+                words[t.form+'다' if tag in ('VV','VA') else t.form]+=1
+        return pos,words
+
+    def show_part(self):
+        name=self.selected_part.get()
+        self.part_search_entry.delete(0,'end')
+        self.part_search_entry.insert(0,name)
+        self.freq_list.delete(0,'end')
+        if not name:
+            self.clear_charts('파트가 없습니다. 추가 버튼이나 page1에서 만들어 주세요.')
+            return
+        if self.kiwi is None:
+            if self.kiwi_error:
+                self.clear_charts(f'형태소 분석기 오류: {self.kiwi_error}')
+            else:
+                self.clear_charts('형태소 분석기 로딩 중...')
+                if getattr(self,'retry_id',None):
+                    self.after_cancel(self.retry_id)
+                self.retry_id=self.after(500,self.show_part)
+            return
+        pos,words=self.analyze(name)
+
+        self.pie_fig.clear()
+        self.draw_pie(self.pie_fig.add_subplot(111),name,pos)
+        self.pie_fig.tight_layout()
+        self.pie_canvas.draw()
+        self.set_percent(self.percent_string(pos))
+
+        for i,(w,c) in enumerate(words.most_common(),1):
+            self.freq_list.insert('end',f'{i}. {w}  -  {c}회')
+        self.bar_fig.clear()
+        self.draw_bar(self.bar_fig.add_subplot(111),name,words)
+        self.bar_fig.tight_layout()
+        self.bar_canvas.draw()
+
+    def draw_pie(self,ax,name,pos):
+        ax.set_title(f'[{name}] 품사 비율')
+        if not pos:
+            ax.text(0.5,0.5,'분석할 단어가 없습니다.',ha='center')
+            ax.axis('off')
+            return
+        items=pos.most_common()
+        total=sum(pos.values())
+        wedges,_,_=ax.pie([c for _,c in items],startangle=90,counterclock=False,
+                          autopct=lambda p:f'{p:.1f}%' if p>=4 else '',pctdistance=0.75,
+                          colors=[f'C{i%10}' if i<10 else '#bbbbbb' for i in range(len(items))])
+        ax.legend(wedges,[f'{k} {c/total*100:.1f}%' for k,c in items],
+                  loc='upper center',bbox_to_anchor=(0.5,0.02),ncol=3,fontsize=8,frameon=False)
+
+    def draw_bar(self,ax,name,words):
+        ax.set_title(f'[{name}] 단어 수 (상위 10개)')
+        top=words.most_common(10)
+        if not top:
+            ax.text(0.5,0.5,'분석할 단어가 없습니다.',ha='center')
+            ax.axis('off')
+            return
+        bars=ax.bar([w for w,_ in top],[c for _,c in top])
+        ax.bar_label(bars)
+        ax.tick_params(axis='x',rotation=45)
+        ax.margins(y=0.12)
+        ax.yaxis.get_major_locator().set_params(integer=True)#세로축은 정수만
+
+    def percent_string(self,pos):
+        total=sum(pos.values())
+        return '   '.join(f'{k}: {c/total*100:.1f}% ({c}개)' for k,c in pos.most_common())
+
+    def set_percent(self,text):
+        self.percent_text.config(state='normal')
+        self.percent_text.delete('1.0','end')
+        self.percent_text.insert('1.0',text)
+        self.percent_text.config(state='disabled')
+
+    def clear_charts(self,message):
+        for fig,canvas in ((self.pie_fig,self.pie_canvas),(self.bar_fig,self.bar_canvas)):
+            fig.clear()
+            canvas.draw()
+        self.set_percent(message)
+
+    def search_part(self):
+        name=self.part_search_entry.get().strip()
+        if name not in self.parts:
+            messagebox.showwarning('알림','해당 파트가 없습니다.')
+            return
+        self.selected_part.set(name)
+        self.show_part()
+
+    def refresh_part_list(self):#page1의 번호 목록도 같이 업데이트
+        self.part_list.delete(0,'end')
+        for i,k in enumerate(self.parts,1):
+            self.part_list.insert('end',f'{i}.{k}')
+
+    def add_part_window(self):
+        win=tk.Toplevel(self)
+        win.title('파트 추가')
+        win.geometry('500x400')
+        win.transient(self)
+        win.grab_set()
+        tk.Label(win,text='파트명').pack(anchor='w',padx=8,pady=(8,0))
+        name_entry=tk.Entry(win)
+        name_entry.pack(fill='x',padx=8)
+        tk.Label(win,text='내용').pack(anchor='w',padx=8,pady=(8,0))
+
+        def save():
+            name=name_entry.get().strip()
+            content=text.get('1.0','end-1c').strip()
+            if not name or not content:
+                messagebox.showwarning('알림','파트명과 내용을 모두 입력하세요',parent=win)
+                return
+            if name in self.parts and not messagebox.askyesno('확인','같은 파트가 있습니다. 덮어쓸까요?',parent=win):
+                return
+            self.parts[name]=content
+            self.selected_part.set(name)
+            win.destroy()
+            self.refresh_part_list()
+            self.refresh_page3()
+
+        tk.Button(win,text='확인',command=save).pack(side='bottom',fill='x',padx=8,pady=8)
+        text=tk.Text(win,wrap='word')
+        text.pack(fill='both',expand=True,padx=8)
+        name_entry.focus_set()
+
+    def delete_part(self):
+        name=self.selected_part.get()
+        if name not in self.parts:
+            messagebox.showwarning('알림','삭제할 파트를 선택하세요')
+            return
+        if not messagebox.askyesno('확인',f"'{name}' 파트를 삭제할까요?"):
+            return
+        del self.parts[name]
+        self.refresh_part_list()
+        self.refresh_page3()
+
+    def save_graph(self):#선택한 파트의 그래프와 품사%를 저장
+        name=self.selected_part.get()
+        if name not in self.parts or self.kiwi is None:
+            messagebox.showwarning('알림','저장할 분석 결과가 없습니다.')
+            return
+        path=filedialog.asksaveasfilename(defaultextension='.png',
+            filetypes=[('PNG 이미지','*.png'),('PDF 문서','*.pdf')])
+        if not path:
+            return
+        pos,words=self.analyze(name)
+        fig=Figure(figsize=(14,7),dpi=120)
+        self.draw_pie(fig.add_subplot(121),name,pos)
+        self.draw_bar(fig.add_subplot(122),name,words)
+        fig.tight_layout()
+        try:
+            fig.savefig(path,bbox_inches='tight')
+        except Exception as e:
+            messagebox.showerror('오류',f'저장할 수 없습니다.\n{e}')
+            return
+        messagebox.showinfo('알림','저장했습니다.')
+
+
+if __name__=='__main__':
+    app=GUI()
+    app.mainloop()
